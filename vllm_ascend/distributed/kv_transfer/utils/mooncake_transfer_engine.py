@@ -11,9 +11,6 @@ from vllm.logger import logger
 
 from vllm_ascend.distributed.kv_transfer.utils.utils import validate_uint64_transfer_columns
 
-# Shared by V1/Hybrid receive executors during initialization and recovery.
-MOONCAKE_RECEIVE_MAX_WORKERS = 32
-
 
 def invalidate_cached_metadata(cache, key, snapshot, lock) -> None:
     """Discard a failed transfer's snapshot without evicting a newer lookup."""
@@ -73,7 +70,6 @@ def batch_transfer_sync_read(
 class GlobalTE:
     def __init__(self):
         self.transfer_engine = None
-        self.initialization_args: tuple[str, str | None] | None = None
         self._initialization_attempted = False
         self.supports_write_arrays: bool = False
         self.supports_read_arrays: bool = False
@@ -109,7 +105,6 @@ class GlobalTE:
                     # fix and repeated-failure resource cleanup is verified.
                     self._initialization_attempted = True
                     engine = TransferEngine()
-                    initialization_args = (hostname, device_name)
                     device_name = device_name if device_name is not None else ""
                     ret_value = engine.initialize(hostname, "P2PHANDSHAKE", "ascend", device_name)
                     if ret_value != 0:
@@ -138,23 +133,8 @@ class GlobalTE:
                             "to use the array API.",
                             ", ".join(missing_array_apis),
                         )
-                    self.initialization_args = initialization_args
                     self.transfer_engine = engine
         return self.transfer_engine
-
-    def release_engine_and_registrations(self) -> list[tuple[int, int]]:
-        """After clients stop I/O and release engine references, reset state and return regions to re-register."""
-        with self.transfer_engine_lock, self.register_buffer_lock:
-            if self.transfer_engine is None or not self.registered_buffers:
-                raise RuntimeError("Expected registered Mooncake transfer engine before release")
-            self.transfer_engine = None
-            regions = self.registered_buffers
-            self.registered_buffers = []
-            self._unregistered_ptrs.clear()
-            self.supports_write_arrays = False
-            self.supports_read_arrays = False
-            self._initialization_attempted = False
-            return regions
 
     def register_buffer(self, ptrs: list[int], sizes: list[int]):
         with self.register_buffer_lock:

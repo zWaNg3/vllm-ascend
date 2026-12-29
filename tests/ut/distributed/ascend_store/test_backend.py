@@ -1142,13 +1142,6 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         backend.store.unregister_buffer.assert_not_called()
         backend.store.close.assert_not_called()
 
-    def test_recovery_release_mixed_store_after_sleep(self):
-        backend, store = self._registered_mixed_backend()
-        backend.unregister_kv_caches()
-        backend.release_for_recovery()
-        self.assertEqual(store.unregister_buffer.call_count, 2)
-        store.close.assert_called_once_with()
-
     def test_mixed_unregister_retries_only_unfinished_regions(self):
         backend, store = self._registered_mixed_backend()
         store.unregister_buffer.side_effect = [0, -1, 0]
@@ -1156,25 +1149,8 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             backend.unregister_kv_caches()
         store.close.assert_not_called()
         backend.unregister_kv_caches()
-        backend.release_for_recovery()
         self.assertEqual(store.unregister_buffer.call_args_list, [call(100), call(200), call(200)])
-        store.close.assert_called_once_with()
-
-    def test_failed_mixed_store_recovery_release_propagates(self):
-        backend, store = self._registered_mixed_backend()
-        store.close.side_effect = [-1, 0]
-        with self.assertRaisesRegex(RuntimeError, "store close failed"):
-            backend.release_for_recovery()
-        self.assertIs(backend.store, store)
-        backend.release_for_recovery()
-        store.unregister_buffer.assert_not_called()
-        self.assertIsNone(backend.store)
-
-    def test_close_mixed_store_after_recovery_release(self):
-        backend, store = self._registered_mixed_backend()
-        backend.release_for_recovery()
-        backend.close()
-        store.close.assert_called_once_with()
+        store.close.assert_not_called()
 
     def test_mixed_store_transfers_original_addresses(self):
         backend, store = self._registered_mixed_backend()
@@ -1221,7 +1197,7 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         result = backend.get(["a", "b", "c"], [[100], [104], [108]], [[4], [4], [4]])
         self.assertEqual(result, [0, 0, -5])
 
-    def test_recovery_releases_partial_mixed_registration(self):
+    def test_partial_mixed_registration_unregisters_only_registered(self):
         for failure in (-1, RuntimeError("Failed to register buffer via store")):
             backend = self._make_backend()
             backend._use_store_independent_te = True
@@ -1240,10 +1216,8 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             store.unregister_buffer.assert_not_called()
             store.close.assert_not_called()
             backend.unregister_kv_caches()
-            backend.release_for_recovery()
             store.unregister_buffer.assert_called_once_with(100)
-            store.close.assert_called_once_with()
-            self.assertIsNone(backend.store)
+            store.close.assert_not_called()
 
     def test_retry_failed_unregister_after_partial_registration(self):
         backend = self._make_backend()
@@ -1268,9 +1242,8 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         store.close.assert_not_called()
 
         backend.unregister_kv_caches()
-        backend.release_for_recovery()
         self.assertEqual(store.unregister_buffer.call_args_list, [call(100), call(100)])
-        store.close.assert_called_once_with()
+        store.close.assert_not_called()
 
     def test_device_only_registration_stops_at_first_failure(self):
         backend = self._make_backend()
@@ -1296,9 +1269,8 @@ class TestMooncakeBackendMethods(unittest.TestCase):
         store.unregister_buffer.assert_not_called()
         store.close.assert_not_called()
         backend.unregister_kv_caches()
-        backend.release_for_recovery()
         self.assertEqual(store.unregister_buffer.call_args_list, [call(100), call(200)])
-        store.close.assert_called_once_with()
+        store.close.assert_not_called()
 
     def test_mixed_store_requires_independent_ddr_store(self):
         backend = self._make_backend()
@@ -1312,21 +1284,6 @@ class TestMooncakeBackendMethods(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "DDR Store"):
                 backend.register_buffer(buffers)
         backend.store.register_buffer.assert_not_called()
-
-    def test_recovery_after_failed_first_host_registration(self):
-        backend = self._make_backend()
-        backend._use_store_independent_te = True
-        backend.config.enable_ssd_offload = False
-        backend.config.enable_ssd_prefetch = False
-        store = backend.store
-        store.register_buffer.return_value = -1
-        store.close.return_value = 0
-        with self.assertRaisesRegex(RuntimeError, "Failed to register buffer via store"):
-            backend.register_buffer([BufferDescriptor(address=100, size_bytes=8, memory_location=MemoryLocation.HOST)])
-        store.close.assert_not_called()
-        backend.release_for_recovery()
-        store.unregister_buffer.assert_not_called()
-        store.close.assert_called_once_with()
 
     def test_exists(self):
         b = self._make_backend()

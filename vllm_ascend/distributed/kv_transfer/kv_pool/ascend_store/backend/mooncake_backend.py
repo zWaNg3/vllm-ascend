@@ -435,22 +435,6 @@ class MooncakeBackend(Backend):
             self.store = self._setup_store()
             self._store_initialized = True
 
-    # Normal shutdown keeps the inherited no-op close(); only in-place recovery
-    # releases the store while the process stays alive.
-    def release_for_recovery(self) -> None:
-        """Release the store's engine reference after its transfer threads exit."""
-        with self._store_init_lock:
-            if self.store is not None:
-                result = self.store.close()
-                if result not in (None, 0):
-                    raise RuntimeError(f"Mooncake store close failed: {result}")
-                self.store = None
-                self.local_seg = None
-                self._store_initialized = False
-                self._uses_global_te = False
-                self._registered_regions.clear()
-                self._released_regions.clear()
-
     def _configure_transfer_engine(self, extra_config: dict[str, Any] | None) -> None:
         _inject_store_qos(extra_config)
         _validate_store_qos()

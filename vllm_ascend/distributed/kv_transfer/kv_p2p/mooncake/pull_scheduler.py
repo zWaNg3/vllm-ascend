@@ -502,10 +502,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         self,
         metadata: Mapping[int | tuple[int, ...], KVConnectorHandshakeMetadata],
     ) -> None:
-        if not self.kv_transfer_config.is_kv_producer or not metadata:
-            return
-        if self._sending_thread is not None:
-            self._sending_thread.update_metadata(metadata)
+        if not self.kv_transfer_config.is_kv_producer or not metadata or self._sending_thread is not None:
             return
 
         ready_event = threading.Event()

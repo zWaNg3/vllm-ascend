@@ -41,7 +41,6 @@ def sentinel_for(manager, hits, events):
     assert not sentinel._prefix_reset_failed
     manager.connector = getattr(manager, "connector", None)
     sentinel.engine = NS(model_executor=NS(collective_rpc=rpc), batch_queue=None, scheduler=manager)
-    sentinel.engine._set_kv_connector_handshake_metadata = Mock()
     sentinel._initial_dp_size = 1
     sentinel._reinit_groups = Mock()
     return sentinel
@@ -181,7 +180,6 @@ def test_cancelled_batch_blocks_released_only_before_hbm_reset(mode):
     sentinel._recover_and_vote(
         request("scale_down" if mode == "scale_down" else "retry", abort=mode != "ordinary"), False
     )
-    assert sentinel.engine._set_kv_connector_handshake_metadata.call_count == int(mode != "scale_down")
     assert scheduler.reset_prefix_cache.call_count == int(mode == "hbm")
     assert not sentinel.engine.batch_queue
     if mode != "scale_down":
@@ -197,17 +195,10 @@ def test_cancelled_batch_blocks_released_only_before_hbm_reset(mode):
         scheduler.reset_prefix_cache.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["batch_drain", "metadata"])
-def test_non_hbm_failure_before_status_collection_allows_another_retry(failure):
+def test_non_hbm_failure_before_status_collection_allows_another_retry():
     scheduler = NS(reset_prefix_cache=Mock(return_value=True))
     sentinel = sentinel_for(scheduler, [False], [])
-    target = (
-        patch.object(type(sentinel).__bases__[0], "_drain_batch_queue", side_effect=RuntimeError("transient"))
-        if failure == "batch_drain"
-        else patch.object(
-            sentinel.engine, "_set_kv_connector_handshake_metadata", side_effect=RuntimeError("transient")
-        )
-    )
+    target = patch.object(type(sentinel).__bases__[0], "_drain_batch_queue", side_effect=RuntimeError("transient"))
     with target, pytest.raises(RuntimeError, match="transient"):
         sentinel._recover_and_vote(request(), False)
     assert not sentinel._prefix_reset_failed
@@ -215,13 +206,10 @@ def test_non_hbm_failure_before_status_collection_allows_another_retry(failure):
     scheduler.reset_prefix_cache.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", ["metadata", "cleanup"])
-def test_returned_reset_survives_post_worker_failure(failure):
+def test_returned_reset_survives_post_worker_failure():
     sentinel = sentinel_for(NS(reset_prefix_cache=Mock()), [True, False], [])
-    target = sentinel.engine if failure == "metadata" else sentinel
-    method = "_set_kv_connector_handshake_metadata" if failure == "metadata" else "_release_cancelled_transfer_requests"
     with (
-        patch.object(target, method, side_effect=RuntimeError("post-worker failure")),
+        patch.object(sentinel, "_release_cancelled_transfer_requests", side_effect=RuntimeError("post-worker failure")),
         pytest.raises(RuntimeError, match="post-worker failure"),
     ):
         sentinel._recover_and_vote(request(), False)
@@ -435,4 +423,3 @@ def test_reported_peer_failure_allows_only_unaffected_dp_to_scale_down(local_kv_
     else:
         sentinel._recover_and_vote(request("scale_down"), False)
     scheduler.reset_prefix_cache.assert_not_called()
-    sentinel.engine._set_kv_connector_handshake_metadata.assert_not_called()

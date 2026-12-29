@@ -10,7 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import make_dataclass, replace
+from dataclasses import make_dataclass
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -22,26 +22,25 @@ from .test_hbm_recovery_contract import ROOT, load_method
 SENTINEL = "vllm_ascend/worker/sentinel/mooncake_recovery.py"
 PD = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_hybrid_connector.py"
 BACKEND = "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/mooncake_backend.py"
-BASE = "vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/backend/base.py"
 
 
-@pytest.mark.parametrize("alive", [False, True])
-def test_pool_closes_store_only_after_transfers_exit(alive):
-    prepare = load_method(SENTINEL, None, "_release_pool_transfers")
-    prepare.__globals__["time"] = time
-    transfer = Mock()
-    transfer.is_alive.return_value = alive
-    worker = NS(kv_send_thread=transfer, kv_recv_thread=None, m_store=Mock(), _previous_save_batch=object())
-    if alive:
-        with pytest.raises(RuntimeError, match="did not exit"):
-            prepare(worker, 0)
-        worker.m_store.release_for_recovery.assert_not_called()
+@pytest.mark.parametrize("pending", [False, True])
+def test_pool_drains_without_closing_store(pending):
+    drain = load_method(SENTINEL, None, "_drain_pool_transfers")
+    wait = load_method(SENTINEL, None, "_wait_for_transfers")
+    wait.__globals__["time"] = time
+    drain.__globals__.update(time=time, _wait_for_transfers=wait)
+    transfer = Mock(request_queue=queue.Queue(), pending_callbacks=0)
+    worker = NS(kv_send_thread=transfer, kv_recv_thread=None, m_store=Mock())
+    if pending:
+        transfer.request_queue.put("old")
+        with pytest.raises(RuntimeError, match="did not finish"):
+            drain(worker, 0)
     else:
-        prepare(worker, 1)
-        worker.m_store.release_for_recovery.assert_called_once()
-        assert worker._previous_save_batch is worker.kv_send_thread is None
-        assert not worker._transfer_threads_started
-    transfer.stop.assert_called_once()
+        drain(worker, 1)
+        transfer.raise_if_failed.assert_called_once()
+    worker.m_store.close.assert_not_called()
+    transfer.stop.assert_not_called()
 
 
 def test_normal_shutdown_does_not_native_close_mooncake_store():
@@ -50,78 +49,21 @@ def test_normal_shutdown_does_not_native_close_mooncake_store():
         node for node in backend_tree.body if isinstance(node, ast.ClassDef) and node.name == "MooncakeBackend"
     )
     backend_methods = {node.name for node in backend.body if isinstance(node, ast.FunctionDef)}
-    assert "release_for_recovery" in backend_methods
+    # No recovery teardown path remains, so shutdown keeps the inherited no-op close().
     assert "close" not in backend_methods
+    assert "release_for_recovery" not in backend_methods
 
-    base_tree = ast.parse((ROOT / BASE).read_text())
-    base = next(node for node in base_tree.body if isinstance(node, ast.ClassDef) and node.name == "Backend")
-    release = next(
-        node for node in base.body if isinstance(node, ast.FunctionDef) and node.name == "release_for_recovery"
+
+def test_drained_transfers_still_report_recovery_to_scheduler():
+    prepare = load_method(
+        "vllm_ascend/worker/sentinel/npu_worker_sentinel.py", "WorkerSentinel", "_release_kv_transfer_resources"
     )
-    assert "self.close()" in ast.unparse(release)
-
-
-def test_pool_close_releases_shared_engine_and_rebinds():
-    release = load_method(BACKEND, "MooncakeBackend", "release_for_recovery")
-    release_pool = load_method(SENTINEL, None, "_release_pool_transfers")
-    restore_pool = load_method(SENTINEL, None, "_restore_pool_transfers")
-    release_pool.__globals__["time"] = time
-    calls = Mock()
-    backend = NS(
-        store=calls.store,
-        _store_init_lock=threading.Lock(),
-        _registered_regions={100: 20},
-        _released_regions={100},
-    )
-    calls.store.close.return_value = None
-    backend.release_for_recovery = lambda: release(backend)
-    manager = calls.manager
-    manager.initialization_args = ("host", None)
-    manager.release_engine_and_registrations.return_value = [(100, 20)]
-
-    def create_engine(*args):
-        assert backend.store is None  # No store client may retain the old engine.
-        manager.transfer_engine = object()
-
-    def initialize_store():
-        backend.store = NS(engine=manager.transfer_engine)
-
-    manager.get_transfer_engine.side_effect = create_engine
-    backend.ensure_initialized = calls.initialize_store
-    calls.initialize_store.side_effect = initialize_store
-    backend.register_buffer = calls.register_pool
-    pool = NS(kv_send_thread=None, kv_recv_thread=None, m_store=backend, _registered_buffers=[(100, 20)])
-    pool._start_kv_transfer_threads = calls.start_pool
-    pd = object()
-    for name in ("release_kv_transfer_resources", "restore_kv_transfer_resources"):
-        method = load_method(SENTINEL, None, name)
-        method.__globals__.update(
-            global_te=manager,
-            clear_cancelled_transfer_requests=calls.clear_old_tasks,
-            _transfer_recovery_handlers=lambda worker: (
-                (release_pool, restore_pool) if worker is pool else (calls.release_pd, calls.restore_pd)
-            ),
-        )
-        if name.startswith("release"):
-            regions = method([pool, pd], 1)
-            assert not backend._registered_regions and not backend._released_regions
-        else:
-            method(NS(), [pool, pd], regions)
-    assert backend.store.engine is manager.transfer_engine
-    manager.get_transfer_engine.assert_called_once_with("host", None)
-    manager.register_buffer.assert_called_once_with([100], [20])
-    assert [call[0] for call in calls.mock_calls] == [
-        "store.close",
-        "release_pd",
-        "clear_old_tasks",
-        "manager.release_engine_and_registrations",
-        "manager.get_transfer_engine",
-        "manager.register_buffer",
-        "restore_pd",
-        "initialize_store",
-        "register_pool",
-        "start_pool",
-    ]
+    connectors = [object()]
+    recovery = Mock()
+    recovery.get_connector_workers.return_value = connectors
+    prepare.__globals__["mooncake_recovery"] = recovery
+    assert prepare(NS(worker=NS(model_runner=Mock())), 1) == connectors
+    recovery.drain_kv_transfer_resources.assert_called_once_with(connectors, 1)
 
 
 V1 = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake_connector.py"
@@ -130,41 +72,34 @@ V2 = "vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py"
 
 @pytest.mark.parametrize("path", [PD, V1, V2])
 @pytest.mark.parametrize("producer", [False, True])
-def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
+def test_pd_recovery_keeps_engine_and_endpoint(path, producer, monkeypatch):
     kind = {PD: "hybrid", V1: "v1", V2: "pull"}[path]
-    release = load_method(SENTINEL, None, f"_release_{'pull' if path == V2 else 'receiver'}_transfers")
+    release = load_method(SENTINEL, None, f"_drain_{'pull' if path == V2 else 'receiver'}_transfers")
     restore = load_method(SENTINEL, None, f"_restore_{kind}_transfers")
     tracker_factory = Mock()
     monkeypatch.setitem(sys.modules, path.removesuffix(".py").replace("/", "."), NS(KVCacheTaskTracker=tracker_factory))
-    old, new = object(), NS(get_rpc_port=lambda: 456)
+    old = object()
     manager = NS(transfer_engine=old)
     helpers = {
         name: load_method(SENTINEL, None, name)
         for name in (
-            "release_mooncake_transfer_resources",
-            "restore_mooncake_transfer_resources",
+            "_drain_mooncake_transfers",
+            "_wait_for_transfers",
             "_restore_receiver_transfers",
         )
     }
     for helper in helpers.values():
-        helper.__globals__.update(threading=threading, time=time, global_te=manager)
-    for method in (release, restore, helpers["_restore_receiver_transfers"]):
-        method.__globals__.update(
-            helpers,
-            ThreadPoolExecutor=ThreadPoolExecutor,
-            MOONCAKE_RECEIVE_MAX_WORKERS=2,
-            torch=NS(npu=NS(set_device=lambda _: None)),
-            replace=replace,
-        )
+        helper.__globals__.update(helpers, time=time, global_te=manager)
+    for method in (release, restore):
+        method.__globals__.update(helpers)
     recv = (
         None
         if producer
         else NS(
             engine=old,
+            is_alive=lambda: True,
             request_queue=queue.Queue(),
             executor=ThreadPoolExecutor(1),
-            device=0,
-            kv_caches={"k": [NS(device=0)]},
             request_task_counts={"old": 1},
             finished_request_markers={"old"},
             pending_reformat={"old": [7]},
@@ -188,20 +123,16 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
         xfer_handshake_metadata=metadata,
         transfer_metadata=metadata,
         vllm_config=NS(),
-        _get_transfer_max_workers=lambda _: 1,
     )
+    executor = recv.executor if recv else None
     release(worker, 1)
-    assert worker.engine is None
-    if recv is not None:
-        assert recv.engine is None
-    manager.transfer_engine = new
     restore(worker)
-    assert worker.engine is new and worker.xfer_handshake_metadata.te_rpc_port == 456
-    if path == V2:
-        assert metadata.te_rpc_port == 123
+    assert worker.engine is old and worker.xfer_handshake_metadata.te_rpc_port == 123
     if recv is not None:
-        assert recv.engine is new
-        if path != V2:
+        assert recv.engine is old and recv.executor is executor
+        if path == V2:
+            assert not recv.remote_metadata
+        else:
             assert not recv.request_task_counts and not recv.finished_request_markers
             assert not recv.proc_not_transfer_request
             if path == V1:
@@ -213,21 +144,22 @@ def test_pd_recovery_rebinds_engine_and_endpoint(path, producer, monkeypatch):
         recv.executor.shutdown()
 
 
-def test_executor_timeout_does_not_release_live_engine():
-    release = load_method(SENTINEL, None, "release_mooncake_transfer_resources")
-    old = object()
-    release.__globals__.update(threading=threading, time=time, global_te=NS(transfer_engine=old))
-    done = threading.Event()
-    with ThreadPoolExecutor(1) as executor:
-        executor.submit(done.wait)
-        recv = NS(engine=old, request_queue=queue.Queue(), executor=executor)
-        worker = NS(engine=old)
-        try:
-            with pytest.raises(RuntimeError, match="executor did not exit"):
-                release(worker, recv, 0.01)
-            assert worker.engine is old and recv.engine is old
-        finally:
-            done.set()
+@pytest.mark.parametrize("pull", [True, False])
+def test_empty_queue_still_waits_for_callbacks(pull):
+    drain = load_method(SENTINEL, None, "_drain_mooncake_transfers")
+    wait = load_method(SENTINEL, None, "_wait_for_transfers")
+    wait.__globals__["time"] = time
+    engine = object()
+    drain.__globals__.update(time=time, global_te=NS(transfer_engine=engine), _wait_for_transfers=wait)
+    recv = NS(
+        request_queue=queue.Queue(),
+        is_alive=lambda: True,
+        pending_callbacks=int(pull),
+        active_peer_request_handlers={"peer"},
+        peer_request_queues_lock=threading.Lock(),
+    )
+    with pytest.raises(RuntimeError, match="KV transfers" if pull else "peer handlers"):
+        drain(NS(engine=engine), recv, 0)
 
 
 @pytest.mark.parametrize("ft", [False, True])

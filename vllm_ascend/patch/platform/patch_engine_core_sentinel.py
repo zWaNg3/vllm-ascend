@@ -49,7 +49,6 @@ class AscendEngineCoreSentinel(EngineCoreSentinel):
                     raise RuntimeError("; ".join(errors))
             self._drain_batch_queue()
             if is_retry:
-                engine._set_kv_connector_handshake_metadata()
                 transfers_recovered = all(result.kv_transfer_recovered for result in results)
                 self._finalize_retry_kv_state(ft_request, transfers_recovered)
         except Exception as exc:

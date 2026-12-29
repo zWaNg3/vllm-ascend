@@ -59,7 +59,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     split_if_not_byte_contiguous,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
-    MOONCAKE_RECEIVE_MAX_WORKERS,
     global_te,
     invalidate_cached_metadata,
 )
@@ -433,7 +432,7 @@ class KVCacheSendingThread(threading.Thread):
 
                 msg = decoder.decode(payload[0])
                 if msg[0] == GET_META_MSG:
-                    sock.send_multipart((identity, b"", encoder.encode(self.metadata)))
+                    sock.send_multipart((identity, b"", encoded_data))
                 elif msg[0] == DONE_RECVING_MSG:
                     logger.debug("Got DONE_RECVING_MSG for request %s", msg[1])
                     with self.recovery_lock:
@@ -536,7 +535,7 @@ class KVCacheRecvingThread(threading.Thread):
         # use device 0 on their first NPU operation.
         kv_cache_device = first_kv_cache[0].device
         self.executor = ThreadPoolExecutor(
-            max_workers=MOONCAKE_RECEIVE_MAX_WORKERS,
+            max_workers=32,
             initializer=torch.npu.set_device,
             initargs=(kv_cache_device,),
         )

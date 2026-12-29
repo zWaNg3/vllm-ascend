@@ -1,0 +1,7 @@
+pr: 27949
+entries:
+  - category: bugfix
+    text: >-
+      Worker retry now preserves Mooncake transfer endpoints and AscendStore
+      clients, avoiding stale peer ports after recovery. The transport stack
+      must support device recovery with existing registrations.
